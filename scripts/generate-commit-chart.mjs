@@ -41,6 +41,16 @@ query CommitActivity($login: String!, $from: DateTime!, $to: DateTime!) {
       startedAt
       endedAt
       totalCommitContributions
+      restrictedContributionsCount
+      contributionCalendar {
+        totalContributions
+        weeks {
+          contributionDays {
+            date
+            contributionCount
+          }
+        }
+      }
       commitContributionsByRepository(maxRepositories: 100) {
         contributions(first: 100) {
           pageInfo {
@@ -391,6 +401,21 @@ async function main() {
   console.log(`Days: ${dates[0]} to ${dates.at(-1)} (${options.timeZone})`);
   console.log(`Queried: ${variables.from} to ${variables.to} (GitHub used ${collection.startedAt} to ${collection.endedAt})`);
   console.log(`Commits per day: ${counts.join(" ")}`);
+  // グラフが空のときに原因を切り分けられるよう、プロフィールのコントリビューション
+  // カレンダー（誰でも見られる数）も記録する。非公開リポジトリの分は、本人が
+  // プロフィールで公開している場合だけ数に含まれる。
+  const calendar = collection.contributionCalendar;
+  const calendarDays = new Map(
+    (calendar?.weeks ?? []).flatMap((week) =>
+      (week?.contributionDays ?? []).map((day) => [day?.date, day?.contributionCount]),
+    ),
+  );
+  console.log(
+    `Profile calendar: ${calendar?.totalContributions ?? "?"} contributions in the queried range, ` +
+      `${collection.restrictedContributionsCount ?? "?"} of them in private repositories ` +
+      `(${collection.totalCommitContributions ?? "?"} commits visible to this token).`,
+  );
+  console.log(`Calendar per day: ${dates.map((date) => calendarDays.get(date) ?? "?").join(" ")}`);
   if (fetchedTotal < collection.totalCommitContributions) {
     // リポジトリ数が上限 (100) を超えた場合。描かれる数が実際より少なくなるので知らせる。
     warn(
