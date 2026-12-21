@@ -36,7 +36,7 @@ jobs:
 
       # ランナーに同梱の Node.js をそのまま使う（スクリプトは依存パッケージなし）
       - name: Test chart generator
-        run: node --test scripts/generate-commit-chart.test.mjs
+        run: node --test scripts/generate-contribution-chart.test.mjs
 
       - name: Generate stats card
         uses: stats-organization/github-readme-stats-action@v2
@@ -50,15 +50,15 @@ jobs:
           fail_on_error: false
 
       # 失敗した場合はここでジョブが止まり、コミットされない（直前のグラフが残る）
-      - name: Generate commit chart
+      - name: Generate contribution chart
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: >-
-          node scripts/generate-commit-chart.mjs
+          node scripts/generate-contribution-chart.mjs
           --user "$GITHUB_REPOSITORY_OWNER"
           --days 30
           --timezone Asia/Tokyo
-          --out assets/commit-activity.svg
+          --out assets/daily-contributions.svg
 
       # グラフは日付が進むたびに変わるので、1 日 1 回はコミットが発生する。
       # 公開リポジトリのスケジュール実行は 60 日間リポジトリに動きがないと自動で
@@ -69,7 +69,7 @@ jobs:
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add assets/github-stats.svg assets/commit-activity.svg
+          git add assets/github-stats.svg assets/daily-contributions.svg
           if git diff --cached --quiet; then
             echo "Cards unchanged; nothing to commit."
             exit 0

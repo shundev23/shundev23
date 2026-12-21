@@ -1,11 +1,14 @@
-// プロフィール README 用の「日別コミット数」カード (SVG) を生成する。
+// プロフィール README 用の「日別コントリビューション数」カード (SVG) を生成する。
 //
-//   GITHUB_TOKEN=... node scripts/generate-commit-chart.mjs \
-//     --user <login> [--days 30] [--timezone UTC] [--out assets/commit-activity.svg]
+//   GITHUB_TOKEN=... node scripts/generate-contribution-chart.mjs \
+//     --user <login> [--days 30] [--timezone UTC] [--out assets/daily-contributions.svg]
 //
-// - データは GitHub GraphQL API のコミットコントリビューション。プロフィールの
-//   コントリビューショングラフに数えられるコミットと同じもので、トークンから
-//   見えないリポジトリの分は含まれない。
+// - データは GitHub GraphQL API のコントリビューションカレンダー。プロフィールに
+//   表示されるカレンダー（いわゆる「草」）と同じ数で、コミットのほかに
+//   プルリクエストやイシューなども含む。
+// - 非公開リポジトリでの活動は、本人がプロフィールで公開している場合に、件数だけが
+//   含まれる。コミットだけを数えるには各リポジトリの中身を読めるトークンが必要に
+//   なるため、ワークフロー標準のトークンで取得できるこの数を使っている。
 // - 対象は --timezone での「昨日」までの --days 日間。当日は集計途中なので含めない。
 //   そのため、同じ日に何度実行しても同じ SVG になる。
 // - 依存パッケージなし。GitHub ホストランナーに同梱の Node.js (20 以上) で動く。
@@ -17,13 +20,12 @@ import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 
 export const MIN_DAYS = 7;
-// contributions(first: 100) は「リポジトリ × 日」ごとに 1 件を返す。問い合わせる範囲は
-// 対象期間に余白と当日を足した日数なので、この上限なら必ず 1 ページに収まる。
+// 棒と日付ラベルを読める大きさで描ける上限。
 export const MAX_DAYS = 90;
 
 const DEFAULT_DAYS = 30;
 const DEFAULT_TIME_ZONE = "UTC";
-const DEFAULT_OUTPUT = "assets/commit-activity.svg";
+const DEFAULT_OUTPUT = "assets/daily-contributions.svg";
 const DEFAULT_API_URL = "https://api.github.com/graphql";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -35,12 +37,11 @@ const REQUEST_TIMEOUT_MS = 30_000;
 const RETRY_DELAYS_MS = [2_000, 5_000];
 
 export const QUERY = `
-query CommitActivity($login: String!, $from: DateTime!, $to: DateTime!) {
+query DailyContributions($login: String!, $from: DateTime!, $to: DateTime!) {
   user(login: $login) {
     contributionsCollection(from: $from, to: $to) {
       startedAt
       endedAt
-      totalCommitContributions
       restrictedContributionsCount
       contributionCalendar {
         totalContributions
@@ -48,17 +49,6 @@ query CommitActivity($login: String!, $from: DateTime!, $to: DateTime!) {
           contributionDays {
             date
             contributionCount
-          }
-        }
-      }
-      commitContributionsByRepository(maxRepositories: 100) {
-        contributions(first: 100) {
-          pageInfo {
-            hasNextPage
-          }
-          nodes {
-            occurredAt
-            commitCount
           }
         }
       }
@@ -160,7 +150,7 @@ async function requestContributions({ token, apiUrl, variables, fetchImpl }) {
       authorization: `Bearer ${token}`,
       "content-type": "application/json",
       // GitHub API は User-Agent のないリクエストを拒否する。
-      "user-agent": "profile-commit-chart",
+      "user-agent": "profile-contribution-chart",
     },
     body: JSON.stringify({ query: QUERY, variables }),
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
@@ -183,52 +173,40 @@ async function requestContributions({ token, apiUrl, variables, fetchImpl }) {
     throw new Error(`GitHub API returned errors: ${payload.errors.map((error) => error?.message).join("; ")}`);
   }
   const collection = payload?.data?.user?.contributionsCollection;
-  if (!Array.isArray(collection?.commitContributionsByRepository)) {
-    throw new Error("GitHub API returned a response without commit contributions");
+  if (!Array.isArray(collection?.contributionCalendar?.weeks)) {
+    throw new Error("GitHub API returned a response without a contribution calendar");
   }
   return collection;
 }
 
-/**
- * API の応答を日別のコミット数に集計する。
- * counts は dates と同じ並び。fetchedTotal は応答に含まれていた全コミット数（期間外の日も含む）。
- */
-export function countCommitsPerDay(collection, dates) {
-  const indexByDate = new Map(dates.map((date, index) => [date, index]));
-  const counts = new Array(dates.length).fill(0);
-  let fetchedTotal = 0;
-
-  for (const repository of collection.commitContributionsByRepository) {
-    const contributions = repository?.contributions;
-    if (!Array.isArray(contributions?.nodes)) {
-      throw new Error("GitHub API returned a repository without contribution days");
+/** カレンダー（週ごとに区切られた日の一覧）から、dates と同じ並びで日別の件数を取り出す。 */
+export function countContributionsPerDay(calendar, dates) {
+  const countByDate = new Map();
+  for (const week of calendar.weeks) {
+    if (!Array.isArray(week?.contributionDays)) {
+      throw new Error("GitHub API returned a calendar week without days");
     }
-    // 取りこぼしたまま少ない数を描くより、失敗させて前回のカードを残す。
-    if (contributions.pageInfo?.hasNextPage) {
-      throw new Error("A repository has more contribution days than fit in one page; use a smaller --days");
-    }
-    for (const node of contributions.nodes) {
-      if (node === null) {
-        continue;
-      }
-      const { occurredAt, commitCount } = node;
+    for (const day of week.contributionDays) {
       const valid =
-        typeof occurredAt === "string" &&
-        /^\d{4}-\d{2}-\d{2}T/.test(occurredAt) &&
-        Number.isInteger(commitCount) &&
-        commitCount >= 0;
+        typeof day?.date === "string" &&
+        /^\d{4}-\d{2}-\d{2}$/.test(day.date) &&
+        Number.isInteger(day.contributionCount) &&
+        day.contributionCount >= 0;
       if (!valid) {
-        throw new Error(`GitHub API returned an unexpected contribution day: ${JSON.stringify(node)}`);
+        throw new Error(`GitHub API returned an unexpected calendar day: ${JSON.stringify(day)}`);
       }
-      fetchedTotal += commitCount;
-      // occurredAt は「その日」を指す日時なので、日付部分をそのまま日別のキーにする。
-      const index = indexByDate.get(occurredAt.slice(0, 10));
-      if (index !== undefined) {
-        counts[index] += commitCount;
-      }
+      countByDate.set(day.date, day.contributionCount);
     }
   }
-  return { counts, fetchedTotal };
+
+  // 応答にない日を 0 件として描くと、実際より少なく見える。失敗させて前回のカードを残す。
+  const missing = dates.filter((date) => !countByDate.has(date));
+  if (missing.length > 0) {
+    throw new Error(
+      `GitHub API returned a calendar without ${missing.length} of the requested days (first: ${missing[0]})`,
+    );
+  }
+  return dates.map((date) => countByDate.get(date));
 }
 
 // ---- 描画 ---------------------------------------------------------------
@@ -298,13 +276,14 @@ export function renderChart({ user, dates, counts }) {
     }
   });
 
-  const summary = `${plural(total, "commit")} in the last ${dates.length} days`;
+  // 見出しの右に並ぶので、幅の広い書体で表示されても見出しと重ならない短さにしている。
+  const summary = `${total.toLocaleString("en-US")} in the last ${dates.length} days`;
   const perDay = dates.map((date, index) => `${date}: ${counts[index]}`).join(", ");
 
   return `${[
     `<svg xmlns="http://www.w3.org/2000/svg" width="${CARD.width}" height="${CARD.height}" viewBox="0 0 ${CARD.width} ${CARD.height}" role="img" aria-labelledby="title desc">`,
-    `  <title id="title">${escapeXml(user)}'s daily commits</title>`,
-    `  <desc id="desc">${plural(total, "commit")} from ${dates[0]} to ${dates.at(-1)}. Per day: ${perDay}</desc>`,
+    `  <title id="title">${escapeXml(user)}'s daily contributions</title>`,
+    `  <desc id="desc">${plural(total, "contribution")} from ${dates[0]} to ${dates.at(-1)}. Per day: ${perDay}</desc>`,
     `  <style>`,
     `    .header { font: 600 18px ${FONT_FAMILY}; fill: ${COLOR.accent}; }`,
     // stats カードは Firefox でだけ見出しを小さくしている。並べたときに揃うよう同じ指定を入れる。
@@ -314,7 +293,7 @@ export function renderChart({ user, dates, counts }) {
     `    .baseline { stroke: ${COLOR.text}; stroke-opacity: 0.5; }`,
     `    .bars { fill: ${COLOR.accent}; }`,
     `  </style>`,
-    `  <text class="header" x="25" y="35">Daily Commits</text>`,
+    `  <text class="header" x="25" y="35">Daily Contributions</text>`,
     `  <text class="label" x="${PLOT.right}" y="35" text-anchor="end">${summary}</text>`,
     `  <g class="grid">`,
     ...gridLines,
@@ -396,37 +375,23 @@ async function main() {
   const variables = queryVariables({ user: options.user, dates, now });
 
   const collection = await fetchContributions({ token: options.token, apiUrl: options.apiUrl, variables });
-  const { counts, fetchedTotal } = countCommitsPerDay(collection, dates);
+  const calendar = collection.contributionCalendar;
+  const counts = countContributionsPerDay(calendar, dates);
+  const total = counts.reduce((sum, count) => sum + count, 0);
 
   console.log(`Days: ${dates[0]} to ${dates.at(-1)} (${options.timeZone})`);
   console.log(`Queried: ${variables.from} to ${variables.to} (GitHub used ${collection.startedAt} to ${collection.endedAt})`);
-  console.log(`Commits per day: ${counts.join(" ")}`);
-  // グラフが空のときに原因を切り分けられるよう、プロフィールのコントリビューション
-  // カレンダー（誰でも見られる数）も記録する。非公開リポジトリの分は、本人が
-  // プロフィールで公開している場合だけ数に含まれる。
-  const calendar = collection.contributionCalendar;
-  const calendarDays = new Map(
-    (calendar?.weeks ?? []).flatMap((week) =>
-      (week?.contributionDays ?? []).map((day) => [day?.date, day?.contributionCount]),
-    ),
-  );
+  console.log(`Contributions per day: ${counts.join(" ")}`);
+  // グラフが空のときに原因を切り分けられるよう、非公開リポジトリの分が数に入っているかを記録する。
+  // 本人がプロフィールで非公開の活動を公開していなければ、ここは 0 になる。
   console.log(
-    `Profile calendar: ${calendar?.totalContributions ?? "?"} contributions in the queried range, ` +
-      `${collection.restrictedContributionsCount ?? "?"} of them in private repositories ` +
-      `(${collection.totalCommitContributions ?? "?"} commits visible to this token).`,
+    `GitHub counted ${calendar.totalContributions} contributions in the queried range, ` +
+      `${collection.restrictedContributionsCount} of them in private repositories.`,
   );
-  console.log(`Calendar per day: ${dates.map((date) => calendarDays.get(date) ?? "?").join(" ")}`);
-  if (fetchedTotal < collection.totalCommitContributions) {
-    // リポジトリ数が上限 (100) を超えた場合。描かれる数が実際より少なくなるので知らせる。
-    warn(
-      `GitHub reports ${collection.totalCommitContributions} commits in the queried range, ` +
-        `but only ${fetchedTotal} were returned; the chart may undercount.`,
-    );
-  }
 
   const svg = renderChart({ user: options.user, dates, counts });
   await writeFileAtomic(options.out, svg);
-  console.log(`Wrote ${options.out} (${counts.reduce((sum, count) => sum + count, 0)} commits).`);
+  console.log(`Wrote ${options.out} (${plural(total, "contribution")}).`);
 }
 
 const runningOnActions = process.env.GITHUB_ACTIONS === "true";
@@ -434,11 +399,7 @@ const runningOnActions = process.env.GITHUB_ACTIONS === "true";
 /** Actions 上では実行結果の画面に出る注釈として、それ以外では通常のログとして出力する。 */
 function annotate(level, message) {
   const escaped = message.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
-  return runningOnActions ? `::${level} title=Commit chart::${escaped}` : `${level}: ${message}`;
-}
-
-function warn(message) {
-  console.warn(annotate("warning", message));
+  return runningOnActions ? `::${level} title=Contribution chart::${escaped}` : `${level}: ${message}`;
 }
 
 const invokedDirectly =

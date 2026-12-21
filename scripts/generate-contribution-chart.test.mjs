@@ -1,5 +1,5 @@
-// generate-commit-chart.mjs のテスト。依存パッケージなしで実行できる:
-//   node --test scripts/generate-commit-chart.test.mjs
+// generate-contribution-chart.mjs のテスト。依存パッケージなしで実行できる:
+//   node --test scripts/generate-contribution-chart.test.mjs
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -8,14 +8,14 @@ import {
   MAX_DAYS,
   MIN_DAYS,
   UsageError,
-  countCommitsPerDay,
+  countContributionsPerDay,
   fetchContributions,
   listDays,
   parseOptions,
   queryVariables,
   renderChart,
   yAxisTicks,
-} from "./generate-commit-chart.mjs";
+} from "./generate-contribution-chart.mjs";
 
 // ---- 対象期間 -------------------------------------------------------------
 
@@ -80,7 +80,7 @@ test("parseOptions applies defaults", () => {
     user: "octocat",
     days: 30,
     timeZone: "UTC",
-    out: "assets/commit-activity.svg",
+    out: "assets/daily-contributions.svg",
     token: "token",
     apiUrl: "https://api.github.com/graphql",
   });
@@ -119,45 +119,68 @@ test("parseOptions rejects invalid input as a usage error", () => {
 
 // ---- 集計 -----------------------------------------------------------------
 
-function collectionOf(...repositories) {
-  return {
-    commitContributionsByRepository: repositories.map((nodes) => ({
-      contributions: { pageInfo: { hasNextPage: false }, nodes },
-    })),
-  };
+/** [日付, 件数] の並びから、API が返す形（7 日ごとの週に区切られたカレンダー）を作る。 */
+function calendarOf(...days) {
+  const weeks = [];
+  for (let start = 0; start < days.length; start += 7) {
+    const contributionDays = days
+      .slice(start, start + 7)
+      .map(([date, contributionCount]) => ({ date, contributionCount }));
+    weeks.push({ contributionDays });
+  }
+  return { weeks };
 }
 
-const day = (date, commitCount) => ({ occurredAt: `${date}T08:00:00Z`, commitCount });
-
-test("countCommitsPerDay adds up repositories and ignores days outside the period", () => {
-  const dates = ["2026-12-18", "2026-12-19", "2026-12-20"];
-  const collection = collectionOf(
-    [day("2026-12-20", 1), day("2026-12-18", 2), null],
-    [day("2026-12-18", 3), day("2026-12-17", 9), day("2026-12-21", 4)],
-    [],
+test("countContributionsPerDay picks the requested days across weeks and ignores the others", () => {
+  const calendar = calendarOf(
+    ["2026-12-12", 8],
+    ["2026-12-13", 9],
+    ["2026-12-14", 2],
+    ["2026-12-15", 0],
+    ["2026-12-16", 7],
+    ["2026-12-17", 4],
+    ["2026-12-18", 5],
+    // ここから 2 週目
+    ["2026-12-19", 0],
+    ["2026-12-20", 1],
+    ["2026-12-21", 6],
   );
-  assert.deepEqual(countCommitsPerDay(collection, dates), { counts: [5, 0, 1], fetchedTotal: 19 });
+  assert.equal(calendar.weeks.length, 2);
+  assert.deepEqual(countContributionsPerDay(calendar, ["2026-12-18", "2026-12-19", "2026-12-20"]), [5, 0, 1]);
 });
 
-test("countCommitsPerDay refuses to draw from an incomplete page", () => {
-  const collection = collectionOf([day("2026-12-18", 2)]);
-  collection.commitContributionsByRepository[0].contributions.pageInfo.hasNextPage = true;
-  assert.throws(() => countCommitsPerDay(collection, ["2026-12-18"]), /more contribution days/);
+test("countContributionsPerDay refuses to draw when a requested day is missing", () => {
+  const calendar = calendarOf(["2026-12-18", 2], ["2026-12-21", 1]);
+  const dates = ["2026-12-18", "2026-12-19", "2026-12-20"];
+  assert.throws(
+    () => countContributionsPerDay(calendar, dates),
+    /without 2 of the requested days \(first: 2026-12-19\)/,
+  );
+  assert.throws(() => countContributionsPerDay({ weeks: [] }, dates), /without 3 of the requested days/);
 });
 
-test("countCommitsPerDay rejects data it does not understand", () => {
+test("countContributionsPerDay rejects data it does not understand", () => {
   const unexpected = [
-    { occurredAt: "2026-12-18T08:00:00Z", commitCount: -1 },
-    { occurredAt: "2026-12-18T08:00:00Z", commitCount: "3" },
-    { occurredAt: "2026-12-18T08:00:00Z", commitCount: 1.5 },
-    { occurredAt: "yesterday", commitCount: 1 },
-    { commitCount: 1 },
+    { date: "2026-12-18", contributionCount: -1 },
+    { date: "2026-12-18", contributionCount: "3" },
+    { date: "2026-12-18", contributionCount: 1.5 },
+    { date: "2026-12-18T08:00:00Z", contributionCount: 1 },
+    { date: "yesterday", contributionCount: 1 },
+    { contributionCount: 1 },
+    { date: "2026-12-18" },
+    null,
   ];
-  for (const node of unexpected) {
-    assert.throws(() => countCommitsPerDay(collectionOf([node]), ["2026-12-18"]), /unexpected contribution day/);
+  for (const day of unexpected) {
+    const calendar = { weeks: [{ contributionDays: [day] }] };
+    assert.throws(
+      () => countContributionsPerDay(calendar, ["2026-12-18"]),
+      /unexpected calendar day/,
+      JSON.stringify(day),
+    );
   }
-  const withoutNodes = { commitContributionsByRepository: [{ contributions: { pageInfo: { hasNextPage: false } } }] };
-  assert.throws(() => countCommitsPerDay(withoutNodes, ["2026-12-18"]), /without contribution days/);
+  for (const week of [{}, null, { contributionDays: "none" }]) {
+    assert.throws(() => countContributionsPerDay({ weeks: [week] }, ["2026-12-18"]), /week without days/);
+  }
 });
 
 // ---- 描画 -----------------------------------------------------------------
@@ -190,29 +213,33 @@ test("renderChart draws one bar per active day and always gives the same output"
 
   assert.equal(svg, renderChart({ user: "octocat", dates, counts }));
   assert.equal(svg.match(/<path /g).length, counts.filter((count) => count > 0).length);
-  assert.ok(svg.includes(`>${total} commits in the last 30 days<`));
-  assert.ok(svg.includes("2026-11-21: 1, 2026-11-22: 0"));
+  assert.ok(svg.includes(">Daily Contributions<"));
+  assert.ok(svg.includes(`>${total} in the last 30 days<`));
+  assert.ok(svg.includes(`>${total} contributions from 2026-11-21 to 2026-12-20. Per day: 2026-11-21: 1, 2026-11-22: 0`));
   assert.ok(svg.startsWith("<svg ") && svg.endsWith("</svg>\n"));
 });
 
-test("renderChart handles a period without commits", () => {
+test("renderChart handles a period without contributions", () => {
   const dates = lastDays(30);
   const svg = renderChart({ user: "octocat", dates, counts: dates.map(() => 0) });
   assert.ok(!svg.includes("<path "));
-  assert.ok(svg.includes(">0 commits in the last 30 days<"));
+  assert.ok(svg.includes(">0 in the last 30 days<"));
+  assert.ok(svg.includes(">0 contributions from "));
   assert.doesNotMatch(svg, /NaN|Infinity|undefined/);
 });
 
-test("renderChart uses the singular for a single commit", () => {
+test("renderChart uses the singular for a single contribution", () => {
   const dates = lastDays(7);
   const svg = renderChart({ user: "octocat", dates, counts: [0, 0, 1, 0, 0, 0, 0] });
-  assert.ok(svg.includes(">1 commit in the last 7 days<"));
+  assert.ok(svg.includes(">1 in the last 7 days<"));
+  assert.ok(svg.includes(">1 contribution from "));
 });
 
-test("renderChart keeps a single commit visible next to a very busy day", () => {
+test("renderChart keeps a single contribution visible next to a very busy day", () => {
   const dates = lastDays(30);
   const counts = dates.map((_, index) => [1, 1000][index] ?? 0);
   const svg = renderChart({ user: "octocat", dates, counts });
+  assert.ok(svg.includes(">1,001 in the last 30 days<"));
 
   const baseline = Number(svg.match(/class="baseline"[^>]* y1="([\d.]+)"/)[1]);
   // 棒の上端の y 座標は、左上の角を描く円弧の終点に現れる。
@@ -224,7 +251,7 @@ test("renderChart keeps a single commit visible next to a very busy day", () => 
 test("renderChart escapes the user name", () => {
   const dates = lastDays(7);
   const svg = renderChart({ user: `<&"'>`, dates, counts: dates.map(() => 0) });
-  assert.ok(svg.includes(`<title id="title">&lt;&amp;&quot;&#39;&gt;'s daily commits</title>`));
+  assert.ok(svg.includes(`<title id="title">&lt;&amp;&quot;&#39;&gt;'s daily contributions</title>`));
 });
 
 test("renderChart keeps date labels apart and labels the latest day for every period", () => {
@@ -246,7 +273,10 @@ test("renderChart keeps date labels apart and labels the latest day for every pe
 
 // ---- API 呼び出し -----------------------------------------------------------
 
-const emptyCollection = { totalCommitContributions: 0, commitContributionsByRepository: [] };
+const emptyCollection = {
+  restrictedContributionsCount: 0,
+  contributionCalendar: { totalContributions: 0, weeks: [] },
+};
 const success = () => Response.json({ data: { user: { contributionsCollection: emptyCollection } } });
 
 /** 用意した応答を順に返す fetch の代役。関数を渡すと、その呼び出し時に実行する（例外を投げる用）。 */
@@ -284,7 +314,7 @@ test("fetchContributions sends the query with the token and returns the collecti
   assert.equal(calls[0].init.method, "POST");
   assert.equal(calls[0].init.headers.authorization, "Bearer secret-token");
   const body = JSON.parse(calls[0].init.body);
-  assert.match(body.query, /commitContributionsByRepository/);
+  assert.match(body.query, /contributionCalendar/);
   assert.deepEqual(body.variables, {
     login: "octocat",
     from: "2026-11-19T00:00:00.000Z",
@@ -341,8 +371,10 @@ test("fetchContributions reports the errors GitHub returns", async (t) => {
   await assert.rejects(promise, /Could not resolve to a User with the login of 'nobody'\./);
 });
 
-test("fetchContributions rejects a response without commit contributions", async (t) => {
-  const odd = () => Response.json({ data: { user: { contributionsCollection: {} } } });
-  const { promise } = request(t, fakeFetch(odd).fetchImpl);
-  await assert.rejects(promise, /without commit contributions/);
+test("fetchContributions rejects a response without a contribution calendar", async (t) => {
+  for (const collection of [{}, { contributionCalendar: {} }, { contributionCalendar: { weeks: null } }]) {
+    const odd = () => Response.json({ data: { user: { contributionsCollection: collection } } });
+    const { promise } = request(t, fakeFetch(odd).fetchImpl);
+    await assert.rejects(promise, /without a contribution calendar/, JSON.stringify(collection));
+  }
 });
