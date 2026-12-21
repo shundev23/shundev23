@@ -1,0 +1,80 @@
+name: Update profile cards
+
+on:
+  schedule:
+    # 毎日 15:17 UTC (日本時間 0:17)。日付が変わった直後に、前日までのグラフへ更新する。
+    # 毎時 0 分は GitHub 全体で実行が集中する。0:00 UTC を指定していたときは開始が
+    # 4〜5 時間遅れていたため、分をずらしている。
+    - cron: "17 15 * * *"
+  # カードの生成方法を変えたときは、すぐに作り直す
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/update-profile-cards.yml
+      - scripts/**
+  # 生成方法を変える PR では、コミットはせず、テストと生成だけを試す
+  pull_request:
+    paths:
+      - .github/workflows/update-profile-cards.yml
+      - scripts/**
+  workflow_dispatch:
+
+# 生成物を push するため、同じブランチに対する同時実行による衝突を防ぐ
+concurrency:
+  group: update-profile-cards-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      # ランナーに同梱の Node.js をそのまま使う（スクリプトは依存パッケージなし）
+      - name: Test chart generator
+        run: node --test scripts/generate-commit-chart.test.mjs
+
+      - name: Generate stats card
+        uses: stats-organization/github-readme-stats-action@v2
+        with:
+          card: stats
+          options: "username=${{ github.repository_owner }}&show_icons=true&theme=transparent&hide_border=true"
+          path: assets/github-stats.svg
+          token: ${{ secrets.GITHUB_TOKEN }}
+          # 既定値 false のまま。生成に失敗しても直前のカードが残るため、
+          # 壊れた画像を表示するよりプロフィールの見た目が安定する。
+          fail_on_error: false
+
+      # 失敗した場合はここでジョブが止まり、コミットされない（直前のグラフが残る）
+      - name: Generate commit chart
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: >-
+          node scripts/generate-commit-chart.mjs
+          --user "$GITHUB_REPOSITORY_OWNER"
+          --days 30
+          --timezone Asia/Tokyo
+          --out assets/commit-activity.svg
+
+      # グラフは日付が進むたびに変わるので、1 日 1 回はコミットが発生する。
+      # 公開リポジトリのスケジュール実行は 60 日間リポジトリに動きがないと自動で
+      # 無効化されるが、このコミットがある限り無効化されない。
+      - name: Commit cards if changed
+        if: github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add assets/github-stats.svg assets/commit-activity.svg
+          if git diff --cached --quiet; then
+            echo "Cards unchanged; nothing to commit."
+            exit 0
+          fi
+          git commit -m "chore: update profile cards"
+          # 実行中にブランチが進んでいても push できるよう、先に取り込む
+          git pull --rebase
+          git push
