@@ -2,7 +2,7 @@
 
 Backend Developer based in Japan 🇯🇵
 
-- **Stack** — Go, C# (.NET), TypeScript
+- **Stack** — C# (.NET), TypeScript
 - **Cloud** — Google Cloud, Docker
 - **Learning** — Security & Cloud Architecture
 
